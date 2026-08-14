@@ -27,6 +27,8 @@ private func _normalizeLayoutReason(workspace: Workspace, windows: [Window]) asy
         let isMacosMinimized = try await (!isMacosFullscreen).andAsync { @MainActor @Sendable in try await window.isMacosMinimized(.cancellable) }
         let isMacosWindowOfHiddenApp = !isMacosFullscreen && !isMacosMinimized &&
             !config.automaticallyUnhideMacosHiddenApps && window.macAppUnsafe.nsApp.isHidden
+        let isMacosBackgroundTab = !isMacosFullscreen && !isMacosMinimized && !isMacosWindowOfHiddenApp &&
+            window.macAppUnsafe.isMacosBackgroundTab(window.windowId)
         switch window.layoutReason {
             case .standard:
                 guard let parent = window.parent else { continue }
@@ -40,10 +42,15 @@ private func _normalizeLayoutReason(workspace: Workspace, windows: [Window]) asy
                     case isMacosWindowOfHiddenApp:
                         window.layoutReason = .macos(prevParentKind: parent.kind)
                         window.bind(to: workspace.macOsNativeHiddenAppsWindowsContainer, adaptiveWeight: WEIGHT_DOESNT_MATTER, index: INDEX_BIND_LAST)
+                    // Background native tabs are parked together with minimized windows. Both are windows that macOS
+                    // took away from us: they are alive, but they can't be laid out until macOS gives them back
+                    case isMacosBackgroundTab:
+                        window.layoutReason = .macos(prevParentKind: parent.kind)
+                        window.bind(to: macosMinimizedWindowsContainer, adaptiveWeight: 1, index: INDEX_BIND_LAST)
                     default: break
                 }
             case .macos(let prevParentKind):
-                if !isMacosFullscreen && !isMacosMinimized && !isMacosWindowOfHiddenApp {
+                if !isMacosFullscreen && !isMacosMinimized && !isMacosWindowOfHiddenApp && !isMacosBackgroundTab {
                     try await exitMacOsNativeUnconventionalState(window: window, prevParentKind: prevParentKind, workspace: workspace, .cancellable)
                 }
         }

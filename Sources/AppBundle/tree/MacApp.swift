@@ -13,6 +13,8 @@ final class MacApp: AbstractApp {
     private let appAxSubscriptions: ThreadGuardedValue<[AxSubscription]> // keep subscriptions in memory
     private let windows: ThreadGuardedValue<[UInt32: AxWindow]> = .init([:])
     private var windowsCount = 0
+    /// Window ids that the app reported via `Ax.windowsAttr` during the last refresh
+    private var axWindowIds: Set<UInt32> = []
     var lastNativeFocusedWindowId: UInt32? = nil
     private var thread: Thread?
     private var setFrameJobs: [UInt32: RunLoopJob] = [:]
@@ -194,6 +196,17 @@ final class MacApp: AbstractApp {
         }
     }
 
+    /// macOS drops a window from `Ax.windowsAttr` the moment it becomes a background native tab.
+    /// The window is still alive, but it occupies no screen space, so it must not occupy tiling space either.
+    /// https://github.com/nikitabobko/AeroSpace/issues/68
+    ///
+    /// `Ax.windowsAttr` also omits windows located on non-active macOS Spaces. Empty `axWindowIds` means that
+    /// the whole app is unobservable (lock screen, or all of its windows are on another Space), and native
+    /// fullscreen windows are filtered out by the caller before this check.
+    func isMacosBackgroundTab(_ windowId: UInt32) -> Bool {
+        !axWindowIds.isEmpty && !axWindowIds.contains(windowId)
+    }
+
     func isWindowHeuristic(_ windowId: UInt32, _ windowLevel: MacOsWindowLevel?, _ cm: CancellationMode) async throws -> Bool {
         return try await withWindow(windowId, cm) { [nsApp, axApp, appId] window, job in
             window.isWindowHeuristic(axApp: axApp.threadGuarded, appId, nsApp.activationPolicy, windowLevel)
@@ -303,7 +316,7 @@ final class MacApp: AbstractApp {
             return []
         }
         guard let thread else { return [] }
-        let (alive, dead) = try await thread.runInLoop(.cancellable) { [nsApp, windows, axApp] (job) -> ([UInt32], [UInt32]) in
+        let (alive, dead, axWindowIds) = try await thread.runInLoop(.cancellable) { [nsApp, windows, axApp] (job) -> ([UInt32], [UInt32], Set<UInt32>) in
             var alive: [UInt32: AxWindow] = windows.threadGuarded
             var dead = [UInt32: AxWindow]()
             // Second line of defence against lock screen. See the first line of defence: closedWindowsCache
@@ -315,15 +328,18 @@ final class MacApp: AbstractApp {
                 }
             }
 
+            var axWindowIds: Set<UInt32> = []
             for (id, window) in axApp.threadGuarded.get(Ax.windowsAttr) ?? [] {
                 try job.checkCancellation()
                 try alive.getOrRegisterAxWindow(windowId: id, window, nsApp, job)
+                axWindowIds.insert(id)
             }
 
             windows.threadGuarded = alive
-            return (Array(alive.keys), Array(dead.keys))
+            return (Array(alive.keys), Array(dead.keys), axWindowIds)
         }
         windowsCount = alive.count
+        self.axWindowIds = axWindowIds
         for windowId in dead {
             setFrameJobs.removeValue(forKey: windowId)?.cancel()
         }
